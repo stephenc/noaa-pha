@@ -1,7 +1,8 @@
 """Station-history (.his) reconstruction driver.
 
-Reads the prepared workspace (<base>/input/raw/tavg, <base>/output/qcf/tavg,
-<base>/input/station.inv; base defaults to data/), classifies each station
+Reads the prepared workspace (<base>/input/raw/<element>,
+<base>/output/qcf/<element>, <base>/input/station.inv; base defaults to data/,
+element to tavg), classifies each station
 (CONUS TOB gate vs PHA-only), runs the exact residual solver, writes one
 JSON solution per station under work/<tag>/solutions, and renders history
 files into <base>/intermediate/history:
@@ -73,8 +74,18 @@ REPO = Path(__file__).resolve().parents[2]
 # Derived state -- solutions, basis cache -- lives under <base>/intermediate;
 # transient TOBMain scratch under <base>/scratch.  set_base re-roots them for
 # an alternate vintage (e.g. data-oldest/).
-RAW_DIR = REPO / "data" / "input" / "raw" / "tavg"
-QCF_DIR = REPO / "data" / "output" / "qcf" / "tavg"
+
+# The element being solved.  GHCN-M v4 publishes tavg only, so tavg is the
+# default and the only element a v4 workspace can hold.  v3 and USHCN publish
+# tmax and tmin as well, and those are separate PHA runs: their QCF coverage
+# differs from tavg's, so they constrain months tavg cannot reach.  TOBUtils
+# computes a distinct bias table for each (BASAV / BASMX / BASMN), and
+# BasisRunner must be told which, or the offsets match no real adjustment.
+ELEMENT = "tavg"
+ELEMENTS = ("tavg", "tmax", "tmin")
+
+RAW_DIR = REPO / "data" / "input" / "raw" / ELEMENT
+QCF_DIR = REPO / "data" / "output" / "qcf" / ELEMENT
 INV_PATH = REPO / "data" / "input" / "station.inv"
 TOB_BIN = REPO / "bin" / "TOBMain"
 CACHE_ROOT = REPO / "data" / "intermediate" / "tob_basis"
@@ -83,20 +94,27 @@ SOLUTIONS_DIR = REPO / "data" / "intermediate" / "solutions"
 HINTS_DIR = REPO / "data" / "intermediate" / "hints"
 
 
-def set_base(base: Path, work_tag: str = "") -> None:
+def set_base(base: Path, work_tag: str = "", element: str = "tavg") -> None:
     """Re-root all data-dependent paths at an alternate vintage workspace.
 
-    base must contain input/raw/tavg, input/station.inv, output/qcf/tavg
-    (as built by qcu_to_inputs.py/qcf_to_outputs.py --base).  Derived state
-    (solutions, basis cache) goes under ``<base>/intermediate`` and transient
-    scratch under ``<base>/scratch`` so a run never writes outside its base
-    dir; different vintages never share caches.  ``work_tag`` is accepted for
-    backward compatibility but no longer used."""
+    base must contain input/raw/<element>, input/station.inv,
+    output/qcf/<element> (as built by qcu_to_inputs.py/qcf_to_outputs.py
+    --base).  Derived state (solutions, basis cache) goes under
+    ``<base>/intermediate`` and transient scratch under ``<base>/scratch`` so a
+    run never writes outside its base dir; different vintages never share
+    caches.  ``work_tag`` is accepted for backward compatibility but no longer
+    used.
+
+    The basis cache is NOT keyed by element here -- BasisRunner keys its own
+    entries -- so solve one element per base directory."""
     global RAW_DIR, QCF_DIR, INV_PATH, CACHE_ROOT, SCRATCH_ROOT, SOLUTIONS_DIR
-    global HINTS_DIR
+    global HINTS_DIR, ELEMENT
+    if element not in ELEMENTS:
+        raise ValueError(f"unknown element {element!r}; want one of {ELEMENTS}")
     base = base.resolve()
-    RAW_DIR = base / "input" / "raw" / "tavg"
-    QCF_DIR = base / "output" / "qcf" / "tavg"
+    ELEMENT = element
+    RAW_DIR = base / "input" / "raw" / ELEMENT
+    QCF_DIR = base / "output" / "qcf" / ELEMENT
     INV_PATH = base / "input" / "station.inv"
     CACHE_ROOT = base / "intermediate" / "tob_basis"
     SCRATCH_ROOT = base / "scratch"
@@ -216,8 +234,8 @@ def solve_station(
     his_dir: Optional[Path] = None,
 ) -> Tuple[str, str]:
     """Solve one station; returns (sid, one-line summary)."""
-    raw_path = RAW_DIR / f"{sid}.raw.tavg"
-    qcf_path = QCF_DIR / f"{sid}.qcf.tavg"
+    raw_path = RAW_DIR / f"{sid}.raw.{ELEMENT}"
+    qcf_path = QCF_DIR / f"{sid}.qcf.{ELEMENT}"
     if not raw_path.exists():
         return sid, f"{sid}\tSKIP\tno-raw"
     inv_all = read_inventory_cached()
@@ -253,7 +271,7 @@ def solve_station(
     )
 
     if conus and not pha_fast_path_ok(sol):
-        runner = BasisRunner(TOB_BIN, SCRATCH_ROOT, CACHE_ROOT)
+        runner = BasisRunner(TOB_BIN, SCRATCH_ROOT, CACHE_ROOT, element=ELEMENT)
 
         _blend_memo: dict = {}
 
@@ -350,7 +368,7 @@ def solve_station(
                 if inv_bases and ci < len(inv_bases):
                     cur_offsets = inv_bases[ci].code_offsets_by_ym
                 else:
-                    _r = BasisRunner(TOB_BIN, SCRATCH_ROOT, CACHE_ROOT)
+                    _r = BasisRunner(TOB_BIN, SCRATCH_ROOT, CACHE_ROOT, element=ELEMENT)
                     _b = _r.get_bases(sid, raw_path, [chosen_coord])
                     cur_offsets = _b[0].code_offsets_by_ym if _b else None
             except Exception:  # pragma: no cover - basis unavailable
@@ -482,7 +500,7 @@ def emit_coop_histories(base: Path, his_dir: Path) -> None:
         for s in inv
         if s.startswith("USC")
         and s not in have
-        and (RAW_DIR / f"{s}.raw.tavg").is_file()
+        and (RAW_DIR / f"{s}.raw.{ELEMENT}").is_file()
     )
     mshr = ghcn_io.read_mshr(base / "mshr_enhanced.txt.zip", set(missing))
     phr = ghcn_io.read_phr(base / "phr.txt.zip", set(missing))
@@ -492,7 +510,7 @@ def emit_coop_histories(base: Path, his_dir: Path) -> None:
         if not m and not p:
             skipped += 1
             continue
-        vals = ghcn_io.read_station_data(RAW_DIR / f"{sid}.raw.tavg").values
+        vals = ghcn_io.read_station_data(RAW_DIR / f"{sid}.raw.{ELEMENT}").values
         if not vals:
             skipped += 1
             continue
@@ -538,7 +556,7 @@ def _dataset_last_month(qcf_dir: Path, sample: int = 40) -> Optional[Tuple[int, 
     import itertools as _it
 
     last: Optional[Tuple[int, int]] = None
-    for p in _it.islice(sorted(qcf_dir.glob("*.qcf.tavg")), sample):
+    for p in _it.islice(sorted(qcf_dir.glob(f"*.qcf.{ELEMENT}")), sample):
         try:
             sd = ghcn_io.read_station_data(p)
         except Exception:
@@ -569,7 +587,7 @@ def _select_stations(args) -> List[str]:
     inv = read_inventory_cached()
     ids = []
     for sid, rec in inv.items():
-        raw = RAW_DIR / f"{sid}.raw.tavg"
+        raw = RAW_DIR / f"{sid}.raw.{ELEMENT}"
         if not raw.exists():
             continue
         gate = is_conus_gate(sid, rec.lat, rec.lon)
@@ -642,6 +660,17 @@ def main() -> None:
         default="data",
         help="workspace root as built by qcu_to_inputs/qcf_to_outputs --base "
         "(default: data); derived state goes under work/<basename>/",
+    )
+    ap.add_argument(
+        "--element",
+        default="tavg",
+        choices=ELEMENTS,
+        help="element to solve (default: tavg).  GHCN-M v4 publishes tavg "
+        "only; v3 and USHCN also publish tmax and tmin, which are SEPARATE "
+        "PHA runs and so constrain months tavg cannot reach.  Each element "
+        "has its own bias table, so a run must not be pointed at another "
+        "element's workspace.  Solve one element per --base directory: the "
+        "solutions and hints directories are not element-keyed",
     )
     ap.add_argument(
         "--skip-existing",
@@ -734,7 +763,7 @@ def main() -> None:
     tag = base.name
     # Always re-root under base (incl. base=data) so nothing is written
     # outside the base dir on any invocation.
-    set_base(base, tag)
+    set_base(base, tag, element=args.element)
     if args.his_dir is None:
         args.his_dir = str(base / "intermediate" / "history")
     if args.summary_file is None:
@@ -760,12 +789,12 @@ def main() -> None:
         # PHAMain iterate this list, so stations absent from the published
         # output set are never processed into the intermediate or the
         # adjusted output.
-        qcf_ids = {p.name.split(".")[0] for p in QCF_DIR.glob("*.qcf.tavg")}
+        qcf_ids = {p.name.split(".")[0] for p in QCF_DIR.glob(f"*.qcf.{ELEMENT}")}
         intermediate = INV_PATH.parent.parent / "intermediate"
         inv_out = intermediate / "station.inv"
         # TOBMain requires its output directory to pre-exist; history is
         # also intermediate-owned (reconstructed, not published inputs).
-        (intermediate / "tob" / "tavg").mkdir(parents=True, exist_ok=True)
+        (intermediate / "tob" / ELEMENT).mkdir(parents=True, exist_ok=True)
         Path(args.his_dir).mkdir(parents=True, exist_ok=True)
         kept = 0
         with open(INV_PATH) as src, open(inv_out, "w") as dst:
